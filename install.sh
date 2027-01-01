@@ -2,44 +2,65 @@
 set -Eeuo pipefail
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
-STATE_HOME=${XDG_STATE_HOME:-"$HOME/.local/state"}
-LIB_DIR="$HOME/.local/lib/waydroid-apple-music"
-APP_CONFIG_DIR="$CONFIG_HOME/waydroid-apple-music"
-USER_UNIT_DIR="$CONFIG_HOME/systemd/user"
+# shellcheck source=scripts/installer_common.sh
+source "$PROJECT_DIR/scripts/installer_common.sh"
+wam_init_user_paths
 STATE_DIR="$STATE_HOME/waydroid-apple-music"
 BACKUP_DIR="$STATE_DIR/backups"
 FEATURE_DIR="$STATE_DIR/features"
 WAYDROID_CONFIG=/var/lib/waydroid/waydroid.cfg
 VENDOR_IMAGE=/var/lib/waydroid/images/vendor.img
-PIPEWIRE_DROPIN="$CONFIG_HOME/pipewire/pipewire.conf.d/99-waydroid-apple-music-hires.conf"
 
 ALL=0
 ARTWORK=0
 ROOT_WORKAROUND=0
+FAKE_WIFI=0
 HIRES=0
 FORCE_VOLUME=0
 BLUETOOTH_FIX=0
 FOLLOW_OUTPUT=0
 AUDIO_WATCHDOG=0
+RESOURCE_RESOLUTION=
+RESOURCE_MAX_CACHED=
+DISABLE_OPTIONAL_PACKAGES=0
 
 if ((EUID == 0)); then
     printf 'Do not run this whole installer with sudo. Run ./install.sh as your desktop user.\n' >&2
     exit 1
 fi
 
+if wam_has_fedora_state; then
+    printf 'Fedora install state exists at %s/waydroid-apple-music/fedora.\n' "$STATE_HOME" >&2
+    printf 'Run ./install-fedora.sh --uninstall first before running ./install.sh.\n' >&2
+    exit 1
+fi
+
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--all]
+Usage: ./install.sh [--all] [--fake-wifi] [--resolution <spec>] [--max-cached-processes <system|8|4>] [--disable-optional-packages]
 
 With no flag, the installer asks before each optional change.
---all turns on every feature.
+--all turns on the standard desktop/audio features (Wi-Fi emulation and
+resource optimizations remain opt-in via their own flags or interactive
+prompts).
 EOF
 }
 
 while (($#)); do
     case "$1" in
         --all) ALL=1 ;;
+        --fake-wifi) FAKE_WIFI=1 ;;
+        --resolution)
+            shift
+            [[ $# -gt 0 ]] || { printf 'Missing value for --resolution\n' >&2; exit 2; }
+            RESOURCE_RESOLUTION=$1
+            ;;
+        --max-cached-processes)
+            shift
+            [[ $# -gt 0 ]] || { printf 'Missing value for --max-cached-processes\n' >&2; exit 2; }
+            RESOURCE_MAX_CACHED=$1
+            ;;
+        --disable-optional-packages) DISABLE_OPTIONAL_PACKAGES=1 ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -73,17 +94,35 @@ if ((ALL)); then
 else
     ask "Look up album artwork with MusicBrainz and Cover Art Archive?" no && ARTWORK=1
     ask "Apply the tested release-keys workaround for Apple's rooted-device warning?" no && ROOT_WORKAROUND=1
+    if (( ! FAKE_WIFI )) && ask "Enable Waydroid Wi-Fi emulation (persist.waydroid.fake_wifi) for Apple Music only?" no; then
+        FAKE_WIFI=1
+    fi
     ask "Install the experimental 32-bit/192 kHz Waydroid audio path?" no && HIRES=1
     ask "Disable Waydroid's safe-volume cap and keep Android music at 15/15?" no && FORCE_VOLUME=1
     ask "Stop automatic Bluetooth phone-call mode for the whole Linux session?" no && BLUETOOTH_FIX=1
     ask "Make movable Linux audio streams follow the current output device?" no && FOLLOW_OUTPUT=1
     ask "Restart Waydroid automatically if its output stream disappears?" no && AUDIO_WATCHDOG=1
+    if [[ -z $RESOURCE_RESOLUTION ]] && ask "Set a lower Waydroid logical resolution to reduce GPU/VRAM load?" no; then
+        printf 'Enter resolution (system, 1280x720, 1600x900, 1920x1080, or <W>x<H>) [1280x720]: '
+        read -r RESOURCE_RESOLUTION || true
+        RESOURCE_RESOLUTION=${RESOURCE_RESOLUTION:-1280x720}
+    fi
+    if [[ -z $RESOURCE_MAX_CACHED ]] && ask "Limit Android 13 max_cached_processes to reduce cached app RAM?" no; then
+        printf 'Choose limit (system, 8 recommended, or 4 aggressive) [8]: '
+        read -r RESOURCE_MAX_CACHED || true
+        RESOURCE_MAX_CACHED=${RESOURCE_MAX_CACHED:-8}
+    fi
+    if (( ! DISABLE_OPTIONAL_PACKAGES )) && ask "Disable 7 curated non-essential Android packages (leaves GMS/GSF/Play Store untouched)?" no; then
+        DISABLE_OPTIONAL_PACKAGES=1
+    fi
 fi
 
 if ! command -v waydroid >/dev/null 2>&1; then
     printf 'Waydroid is not installed. Install it first: https://docs.waydro.id/usage/install-on-desktops\n' >&2
     exit 1
 fi
+
+wam_validate_resource_flags "$PROJECT_DIR" "$RESOURCE_RESOLUTION" "$RESOURCE_MAX_CACHED"
 
 packages=()
 command -v adb >/dev/null 2>&1 || packages+=(adb)
@@ -129,7 +168,10 @@ if ((BLUETOOTH_FIX || FOLLOW_OUTPUT)); then
 fi
 
 ADB_PATH=$(command -v adb)
-mkdir -p "$LIB_DIR" "$APP_CONFIG_DIR" "$USER_UNIT_DIR" "$BACKUP_DIR" "$FEATURE_DIR"
+mkdir -p "$LIB_DIR" "$APP_CONFIG_DIR" "$USER_UNIT_DIR" "$FEATURE_DIR"
+wam_ensure_private_dir "$STATE_DIR"
+wam_ensure_private_dir "$BACKUP_DIR"
+printf 'ubuntu\n' >"$STATE_DIR/installer"
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TEMP_DIR"' EXIT
 
@@ -150,29 +192,25 @@ if ((HIRES)); then
 fi
 
 backup_user_file() {
-    local path=$1 label=$2 marker
-    marker="$BACKUP_DIR/$label.status"
-    [[ -e $marker ]] && return
-    if [[ -f $path ]]; then
-        cp -p -- "$path" "$BACKUP_DIR/$label"
-        printf 'present\n' >"$marker"
-    else
-        printf 'absent\n' >"$marker"
-    fi
+    wam_backup_user_file "$BACKUP_DIR" "$1" "$2"
 }
 
 record_installed_hash() {
-    local source=$1 label=$2
-    sha256sum "$source" | awk '{print $1}' >"$BACKUP_DIR/$label.installed-sha256"
+    wam_record_installed_hash "$BACKUP_DIR" "$1" "$2"
 }
 
 backup_overlay_file() {
     local destination=$1 label=$2 marker
     marker="$BACKUP_DIR/$label.status"
     [[ -e $marker ]] && return
+    if sudo test -L "$destination"; then
+        printf 'Refusing symlinked Waydroid overlay path: %s\n' "$destination" >&2
+        exit 1
+    fi
     if sudo test -f "$destination"; then
         sudo cp --preserve=mode,timestamps -- "$destination" "$BACKUP_DIR/$label"
         sudo chown "$(id -u):$(id -g)" "$BACKUP_DIR/$label"
+        wam_sha256_file "$BACKUP_DIR/$label" >"$BACKUP_DIR/$label.backup-sha256"
         printf 'present\n' >"$marker"
     else
         printf 'absent\n' >"$marker"
@@ -222,30 +260,41 @@ waydroid_rootfs_mounted() {
     '
 }
 
-backup_user_file "$LIB_DIR/waydroid_apple_mpris.py" bridge.py
-backup_user_file "$APP_CONFIG_DIR/bridge.env" bridge.env
-backup_user_file "$USER_UNIT_DIR/waydroid-apple-mpris.service" service
-if [[ ! -e $STATE_DIR/service-before ]]; then
-    before_enabled=$(systemctl --user is-enabled waydroid-apple-mpris.service 2>/dev/null || true)
-    before_active=$(systemctl --user is-active waydroid-apple-mpris.service 2>/dev/null || true)
-    printf '%s\n%s\n' "${before_enabled:-not-found}" "${before_active:-inactive}" \
-        >"$STATE_DIR/service-before"
+install_managed_component() {
+    local source=$1 dest=$2 label=$3 mode=$4
+    wam_install_user_file_respecting_edits "$BACKUP_DIR" "$source" "$dest" "$label" "$mode"
+    if ((WAM_FILE_PRESERVED)); then
+        if [[ ! -f $dest ]] || [[ $(wam_sha256_file "$dest") != "$(wam_sha256_file "$source")" ]]; then
+            printf 'WARN: preserved user-modified component differs from this version and may be incompatible: %s\n' "$dest" >&2
+            preserved_incompatible_components+=("$dest")
+        fi
+    fi
+}
+
+wam_capture_service_state "$STATE_DIR"
+
+preserved_incompatible_components=()
+install_managed_component "$PROJECT_DIR/src/waydroid_apple_mpris.py" "$LIB_DIR/waydroid_apple_mpris.py" bridge.py 0755
+install_managed_component "$PROJECT_DIR/scripts/waydroid_adb.py" "$LIB_DIR/waydroid_adb.py" waydroid_adb.py 0644
+install_managed_component "$PROJECT_DIR/src/waydroid_media_artwork.dex" "$LIB_DIR/waydroid_media_artwork.dex" waydroid_media_artwork.dex 0644
+install_managed_component "$PROJECT_DIR/systemd/waydroid-apple-mpris.service" "$USER_UNIT_DIR/waydroid-apple-mpris.service" service 0644
+
+wam_write_bridge_env "$TEMP_DIR/bridge.env" "$ARTWORK" "$FORCE_VOLUME" "$AUDIO_WATCHDOG" "$ADB_PATH"
+wam_install_user_file_respecting_edits "$BACKUP_DIR" "$TEMP_DIR/bridge.env" "$APP_CONFIG_DIR/bridge.env" bridge.env 0600
+if ((WAM_FILE_PRESERVED)) && [[ -f $APP_CONFIG_DIR/bridge.env ]]; then
+    if ! grep -q "^WAYDROID_APPLE_MPRIS_CATALOG_ARTWORK=${ARTWORK}$" "$APP_CONFIG_DIR/bridge.env"; then
+        printf 'WARN: preserved %s keeps a different WAYDROID_APPLE_MPRIS_CATALOG_ARTWORK setting than requested (%s).\n' \
+            "$APP_CONFIG_DIR/bridge.env" "$ARTWORK" >&2
+    fi
+    if ! grep -q "^WAYDROID_APPLE_MPRIS_FORCE_VOLUME=${FORCE_VOLUME}$" "$APP_CONFIG_DIR/bridge.env"; then
+        printf 'WARN: preserved %s keeps a different WAYDROID_APPLE_MPRIS_FORCE_VOLUME setting than requested (%s).\n' \
+            "$APP_CONFIG_DIR/bridge.env" "$FORCE_VOLUME" >&2
+    fi
+    if ! grep -q "^WAYDROID_APPLE_MPRIS_AUDIO_WATCHDOG=${AUDIO_WATCHDOG}$" "$APP_CONFIG_DIR/bridge.env"; then
+        printf 'WARN: preserved %s keeps a different WAYDROID_APPLE_MPRIS_AUDIO_WATCHDOG setting than requested (%s).\n' \
+            "$APP_CONFIG_DIR/bridge.env" "$AUDIO_WATCHDOG" >&2
+    fi
 fi
-
-record_installed_hash "$PROJECT_DIR/src/waydroid_apple_mpris.py" bridge.py
-record_installed_hash "$PROJECT_DIR/systemd/waydroid-apple-mpris.service" service
-install -m 0755 "$PROJECT_DIR/src/waydroid_apple_mpris.py" "$LIB_DIR/waydroid_apple_mpris.py"
-install -m 0644 "$PROJECT_DIR/systemd/waydroid-apple-mpris.service" "$USER_UNIT_DIR/waydroid-apple-mpris.service"
-
-cat >"$TEMP_DIR/bridge.env" <<EOF
-WAYDROID_APPLE_MPRIS_CATALOG_ARTWORK=$ARTWORK
-WAYDROID_APPLE_MPRIS_FORCE_VOLUME=$FORCE_VOLUME
-WAYDROID_APPLE_MPRIS_AUDIO_WATCHDOG=$AUDIO_WATCHDOG
-WAYDROID_APPLE_MPRIS_WATCHDOG_GRACE=1.0
-WAYDROID_APPLE_MPRIS_ADB=$ADB_PATH
-EOF
-record_installed_hash "$TEMP_DIR/bridge.env" bridge.env
-install -m 0600 "$TEMP_DIR/bridge.env" "$APP_CONFIG_DIR/bridge.env"
 touch "$FEATURE_DIR/bridge"
 
 waydroid_changed=0
@@ -284,6 +333,14 @@ if ((HIRES)); then
     backup_overlay_file "$overlay64" overlay-lib64
     backup_overlay_file "$overlay_policy" overlay-policy
     touch "$FEATURE_DIR/hires-overlay"
+
+    # Verify staged fixed-192 hashes before invoking privileged installs.
+    if [[ $(wam_sha256_file "$TEMP_DIR/hires/vendor/lib/hw/audio.primary.waydroid.so") != 8dfce910cf5ab8d9c09d41931929f9c44d5d7dbfc39209bea43dc485c97aa181 || \
+          $(wam_sha256_file "$TEMP_DIR/hires/vendor/lib64/hw/audio.primary.waydroid.so") != 1359f72b9a54a364f334f12e1c1851c78743a0865ec506cf2bfa9a1e2ab3e740 || \
+          $(wam_sha256_file "$TEMP_DIR/hires/vendor/etc/audio_policy_configuration.xml") != 10c5585054a1dd3bc0aa622947f63639b9a3eff68b58a0934d58a5102fd3defa ]]; then
+        printf 'Staged high-rate overlay checksum verification failed; refusing privileged copy.\n' >&2
+        exit 1
+    fi
 
     # Stage each file beside its destination. The final renames are atomic, so
     # an interrupted copy cannot leave a truncated audio HAL in the overlay.
@@ -327,8 +384,52 @@ if ((FOLLOW_OUTPUT)); then
     touch "$FEATURE_DIR/follow-output"
 fi
 
-systemctl --user daemon-reload
-systemctl --user enable --now waydroid-apple-mpris.service
+optional_failed=0
+optional_deferred=0
+if ((FAKE_WIFI)); then
+    if ! wam_apply_fake_wifi "$PROJECT_DIR" "$STATE_DIR" "$FEATURE_DIR"; then
+        optional_failed=1
+    fi
+    ((WAM_FAKE_WIFI_DEFERRED)) && optional_deferred=1
+fi
 
-printf '\nInstalled. Start Apple Music in Waydroid and accept the one-time ADB prompt.\n'
+resource_args=()
+[[ -n $RESOURCE_RESOLUTION ]] && resource_args+=(--resolution "$RESOURCE_RESOLUTION")
+[[ -n $RESOURCE_MAX_CACHED ]] && resource_args+=(--max-cached-processes "$RESOURCE_MAX_CACHED")
+((DISABLE_OPTIONAL_PACKAGES)) && resource_args+=(--disable-optional-packages)
+
+if ((${#resource_args[@]})); then
+    if ! wam_apply_resources "$PROJECT_DIR" "$STATE_DIR" "$FEATURE_DIR" "$ADB_PATH" "${resource_args[@]}"; then
+        optional_failed=1
+    fi
+    ((WAM_RESOURCES_DEFERRED)) && optional_deferred=1
+fi
+
+systemctl --user daemon-reload
+if systemctl --user is-active --quiet waydroid-apple-mpris.service 2>/dev/null; then
+    systemctl --user enable waydroid-apple-mpris.service >/dev/null
+    systemctl --user restart waydroid-apple-mpris.service
+else
+    systemctl --user enable --now waydroid-apple-mpris.service
+fi
+
+if ((optional_failed)); then
+    printf '\nInstall incomplete: one or more optional Waydroid integration steps failed (see ERROR above).\n' >&2
+    exit 1
+fi
+
+if ((${#preserved_incompatible_components[@]})); then
+    printf '\nUpgrade incomplete: preserved user-modified component(s) differ from this version and may be incompatible:\n' >&2
+    for comp in "${preserved_incompatible_components[@]}"; do
+        printf '  %s\n' "$comp" >&2
+    done
+    printf 'Back up or remove those file(s) and re-run ./install.sh to complete the upgrade.\n' >&2
+    exit 1
+fi
+
+if ((optional_deferred)); then
+    printf '\nInstalled with deferred live Waydroid steps (see above).\n'
+else
+    printf '\nInstalled. Start Apple Music in Waydroid and accept the one-time ADB prompt.\n'
+fi
 printf 'Run ./verify.sh to check the setup. Run ./uninstall.sh to undo it.\n'
