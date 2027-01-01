@@ -15,10 +15,13 @@ jobs:
       - name: Install test dependencies
         run: sudo apt-get update && sudo apt-get install -y python3-dbus python3-gi shellcheck
       - name: Check Python syntax
-        run: /usr/bin/python3 -m compileall -q src scripts tests
+        run: /usr/bin/python3 -m compileall -q src scripts tests tools
       - name: Run tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
       - name: Check shell syntax
-        run: bash -n install.sh uninstall.sh verify.sh
+        run: |
+          for script in scripts/*.sh ./*.sh; do
+            bash -n "$script"
+          done
       - name: Run ShellCheck
-        run: shellcheck install.sh uninstall.sh verify.sh
+        run: shellcheck -x scripts/*.sh ./*.sh
