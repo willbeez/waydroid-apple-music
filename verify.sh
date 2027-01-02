@@ -2,11 +2,12 @@
 set -u
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
-STATE_HOME=${XDG_STATE_HOME:-"$HOME/.local/state"}
+# shellcheck source=scripts/installer_common.sh
+source "$PROJECT_DIR/scripts/installer_common.sh"
+wam_init_user_paths
 STATE_DIR="$STATE_HOME/waydroid-apple-music"
 FEATURE_DIR="$STATE_DIR/features"
-ENV_FILE="$CONFIG_HOME/waydroid-apple-music/bridge.env"
+ENV_FILE="$APP_CONFIG_DIR/bridge.env"
 failures=0
 temp_dir=
 trap '[[ -z ${temp_dir:-} ]] || rm -rf -- "$temp_dir"' EXIT
@@ -21,7 +22,7 @@ else
     fail "media-control bridge is not running"
 fi
 
-if [[ -f $HOME/.local/lib/waydroid-apple-music/waydroid_apple_mpris.py ]]; then
+if [[ -f $HOME/.local/lib/waydroid-apple-music/waydroid_apple_mpris.py && -f $HOME/.local/lib/waydroid-apple-music/waydroid_adb.py && -f $HOME/.local/lib/waydroid-apple-music/waydroid_media_artwork.dex ]]; then
     ok "bridge code is installed"
 else
     fail "bridge code is missing"
@@ -118,17 +119,43 @@ if [[ -f $FEATURE_DIR/follow-output ]] && command -v wpctl >/dev/null 2>&1; then
     done
 fi
 
-if waydroid status 2>/dev/null | grep -q 'Session:[[:space:]]*RUNNING'; then
-    lease=/var/lib/misc/dnsmasq.waydroid0.leases
-    ip=$(awk 'NF >= 3 {value=$3} END {print value}' "$lease" 2>/dev/null)
+pid_max_adb=""
+pid_max_serial=""
+pid_max_running=0
+if wam_waydroid_session_running; then
+    pid_max_running=1
+    if [[ -f $FEATURE_DIR/fake-wifi || -f $STATE_DIR/waydroid-fake-wifi.json ]]; then
+        if /usr/bin/python3 "$PROJECT_DIR/scripts/waydroid_config.py" \
+            fake-wifi status \
+            --state "$STATE_DIR/waydroid-fake-wifi.json" \
+            --check >/dev/null 2>&1; then
+            ok "Waydroid Wi-Fi emulation is enabled for Apple Music"
+        else
+            fail "Waydroid Wi-Fi emulation is not active for Apple Music"
+        fi
+    fi
+    ip=$(wam_discover_waydroid_ip)
     if [[ -n ${ip:-} && -n ${adb_path:-} ]]; then
         timeout 5s "$adb_path" connect "$ip:5555" >/dev/null 2>&1 || true
         if [[ $(timeout 5s "$adb_path" -s "$ip:5555" get-state 2>/dev/null) == device ]]; then
             ok "local ADB connection is authorized"
+            pid_max_adb=$adb_path
+            pid_max_serial="$ip:5555"
             if timeout 8s "$adb_path" -s "$ip:5555" shell pm path com.apple.android.music 2>/dev/null | grep -q '^package:'; then
                 ok "Apple Music is installed in Waydroid"
             else
                 warn "Apple Music was not found in Waydroid"
+            fi
+            if [[ -f $FEATURE_DIR/waydroid-resources || -f $STATE_DIR/waydroid-resources.json ]]; then
+                if /usr/bin/python3 "$PROJECT_DIR/scripts/waydroid_resources.py" \
+                    --state "$STATE_DIR/waydroid-resources.json" \
+                    --adb "$adb_path" \
+                    --serial "$ip:5555" \
+                    status --check >/dev/null 2>&1; then
+                    ok "Waydroid resource optimizations match saved state"
+                else
+                    fail "Waydroid resource optimizations diverge from saved state"
+                fi
             fi
         else
             warn "ADB is waiting for approval inside Waydroid"
@@ -139,5 +166,21 @@ if waydroid status 2>/dev/null | grep -q 'Session:[[:space:]]*RUNNING'; then
 else
     warn "Waydroid is stopped; start Apple Music to check ADB and the app"
 fi
+
+wam_check_container_pid_max "$pid_max_running" "$pid_max_adb" "$pid_max_serial"
+case "$WAM_PID_MAX_STATUS" in
+    ok)
+        ok "Waydroid container kernel.pid_max is $WAM_CONTAINER_PID_MAX (safe for 32-bit Android services)"
+        ;;
+    warn_high)
+        warn "Waydroid container kernel.pid_max is $WAM_CONTAINER_PID_MAX (> 65535); 32-bit Android services (including android.hardware.audio.service) may abort or hang after standby/PID churn (see docs/fedora.md)"
+        ;;
+    unchecked_stopped)
+        warn "Waydroid container kernel.pid_max check was not performed (Waydroid is stopped)"
+        ;;
+    *)
+        warn "Waydroid container kernel.pid_max check was not performed (container pid_max unavailable without authorized ADB)"
+        ;;
+esac
 
 exit "$failures"

@@ -2,24 +2,25 @@
 set -Eeuo pipefail
 
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
-STATE_HOME=${XDG_STATE_HOME:-"$HOME/.local/state"}
-CACHE_HOME=${XDG_CACHE_HOME:-"$HOME/.cache"}
-LIB_DIR="$HOME/.local/lib/waydroid-apple-music"
-APP_CONFIG_DIR="$CONFIG_HOME/waydroid-apple-music"
-USER_UNIT_DIR="$CONFIG_HOME/systemd/user"
+# shellcheck source=scripts/installer_common.sh
+source "$PROJECT_DIR/scripts/installer_common.sh"
+wam_init_user_paths
 STATE_DIR="$STATE_HOME/waydroid-apple-music"
 BACKUP_DIR="$STATE_DIR/backups"
 FEATURE_DIR="$STATE_DIR/features"
 WAYDROID_CONFIG=/var/lib/waydroid/waydroid.cfg
-PIPEWIRE_DROPIN="$CONFIG_HOME/pipewire/pipewire.conf.d/99-waydroid-apple-music-hires.conf"
 
 if ((EUID == 0)); then
     printf 'Do not run this whole uninstaller with sudo. Run ./uninstall.sh as your desktop user.\n' >&2
     exit 1
 fi
 
-if [[ ! -d $STATE_DIR ]]; then
+if ! wam_has_ubuntu_state; then
+    if wam_has_fedora_state; then
+        printf 'Found Fedora install state at %s/waydroid-apple-music/fedora.\n' "$STATE_HOME" >&2
+        printf 'Run ./install-fedora.sh --uninstall instead of ./uninstall.sh. Nothing was removed.\n' >&2
+        exit 1
+    fi
     printf 'No install state was found. Nothing was removed.\n'
     exit 0
 fi
@@ -43,52 +44,64 @@ TEMP_DIR=$(mktemp -d)
 trap 'rm -rf -- "$TEMP_DIR"' EXIT
 
 restore_user_file() {
-    local path=$1 label=$2 marker expected_file current_hash expected_hash status
-    marker="$BACKUP_DIR/$label.status"
-    [[ -f $marker ]] || return
-    expected_file="$BACKUP_DIR/$label.installed-sha256"
-    if [[ ! -f $path ]]; then
-        printf 'Leaving user-removed file alone: %s\n' "$path"
-        return
-    fi
-    if [[ ! -f $expected_file ]]; then
-        printf 'Leaving file alone because its install hash is missing: %s\n' "$path"
-        return
-    fi
-    current_hash=$(sha256sum "$path" 2>/dev/null | awk '{print $1}')
-    expected_hash=$(<"$expected_file")
-    if [[ $current_hash != "$expected_hash" ]]; then
-        printf 'Leaving user-changed file alone: %s\n' "$path"
-        return
-    fi
-    status=$(<"$marker")
-    if [[ $status == present ]]; then
-        install -D -m "$(stat -c '%a' "$BACKUP_DIR/$label")" \
-            "$BACKUP_DIR/$label" "$path"
-    else
-        rm -f -- "$path"
-    fi
+    wam_restore_user_file "$BACKUP_DIR" "$1" "$2"
 }
 
 restore_overlay_file() {
     local destination=$1 label=$2 expected_hash=$3 marker status current_hash
+    local backup_file backup_hash_file expected_backup_hash actual_backup_hash
     marker="$BACKUP_DIR/$label.status"
-    [[ -f $marker ]] || return
+    backup_file="$BACKUP_DIR/$label"
+    backup_hash_file="$BACKUP_DIR/$label.backup-sha256"
+    [[ -e $marker || -L $marker ]] || return 0
+    if [[ -L $marker || ! -f $marker ]]; then
+        printf 'Leaving overlay alone because backup marker is invalid: %s\n' "$destination"
+        keep_state_dir=1
+        return 0
+    fi
+    status=$(<"$marker")
+    if [[ $status != present && $status != absent ]]; then
+        printf 'Leaving overlay alone because backup marker is damaged (%s): %s\n' "$status" "$destination"
+        keep_state_dir=1
+        return 0
+    fi
+    if sudo test -L "$destination"; then
+        printf 'Leaving symlinked overlay alone: %s\n' "$destination"
+        keep_state_dir=1
+        return 0
+    fi
     if ! sudo test -f "$destination"; then
         printf 'Leaving externally removed overlay alone: %s\n' "$destination"
-        return
+        keep_state_dir=1
+        return 0
     fi
     current_hash=$(sha256sum "$destination" 2>/dev/null | awk '{print $1}')
     if [[ $current_hash != "$expected_hash" ]]; then
         printf 'Leaving externally changed overlay alone: %s\n' "$destination"
-        return
+        keep_state_dir=1
+        return 0
     fi
-    status=$(<"$marker")
     if [[ $status == present ]]; then
-        sudo install -D -m "$(stat -c '%a' "$BACKUP_DIR/$label")" \
-            "$BACKUP_DIR/$label" "$destination"
+        if [[ -L $backup_file || ! -f $backup_file ]]; then
+            printf 'Leaving overlay alone because backup copy is missing or invalid: %s\n' "$destination"
+            keep_state_dir=1
+            return 0
+        fi
+        if [[ -f $backup_hash_file ]]; then
+            expected_backup_hash=$(<"$backup_hash_file")
+            actual_backup_hash=$(wam_sha256_file "$backup_file")
+            if [[ -z $expected_backup_hash || $actual_backup_hash != "$expected_backup_hash" ]]; then
+                printf 'Leaving overlay alone because backup digest does not match: %s\n' "$destination"
+                keep_state_dir=1
+                return 0
+            fi
+        fi
+        sudo install -D -m "$(stat -c '%a' "$backup_file")" \
+            "$backup_file" "$destination"
+        rm -f -- "$marker" "$backup_file" "$backup_hash_file"
     else
         sudo rm -f -- "$destination"
+        rm -f -- "$marker" "$backup_file" "$backup_hash_file"
     fi
 }
 
@@ -116,7 +129,12 @@ waydroid_rootfs_mounted() {
     '
 }
 
-systemctl --user disable --now waydroid-apple-mpris.service >/dev/null 2>&1 || true
+keep_state_dir=0
+wam_disable_owned_service "$STATE_DIR"
+((WAM_SERVICE_PENDING)) && keep_state_dir=1
+
+wam_restore_fake_wifi "$PROJECT_DIR" "$STATE_DIR"
+((WAM_FAKE_WIFI_PENDING)) && keep_state_dir=1
 
 waydroid_changed=0
 if [[ -f $FEATURE_DIR/hires-overlay ]]; then
@@ -149,9 +167,17 @@ if ((waydroid_changed)); then
 fi
 
 audio_changed=0
-if [[ -f $FEATURE_DIR/pipewire-hires ]]; then
+if [[ -f $FEATURE_DIR/pipewire-hires || -f $BACKUP_DIR/pipewire-hires.conf.status ]]; then
     restore_user_file "$PIPEWIRE_DROPIN" pipewire-hires.conf
-    audio_changed=1
+    case "$WAM_RESTORE_RESULT" in
+        restored|removed)
+            rm -f -- "$FEATURE_DIR/pipewire-hires"
+            audio_changed=1
+            ;;
+        skipped_*)
+            keep_state_dir=1
+            ;;
+    esac
 fi
 
 if [[ -f $STATE_DIR/wireplumber-settings.tsv ]]; then
@@ -182,28 +208,55 @@ if ((audio_changed)); then
 fi
 
 restore_user_file "$LIB_DIR/waydroid_apple_mpris.py" bridge.py
+[[ $WAM_RESTORE_RESULT == skipped_* ]] && keep_state_dir=1
+restore_user_file "$LIB_DIR/waydroid_adb.py" waydroid_adb.py
+[[ $WAM_RESTORE_RESULT == skipped_* ]] && keep_state_dir=1
+restore_user_file "$LIB_DIR/waydroid_media_artwork.dex" waydroid_media_artwork.dex
+[[ $WAM_RESTORE_RESULT == skipped_* ]] && keep_state_dir=1
 restore_user_file "$APP_CONFIG_DIR/bridge.env" bridge.env
+[[ $WAM_RESTORE_RESULT == skipped_* ]] && keep_state_dir=1
 restore_user_file "$USER_UNIT_DIR/waydroid-apple-mpris.service" service
-systemctl --user daemon-reload
-
-before_enabled=not-found
-before_active=inactive
-if [[ -f $STATE_DIR/service-before ]]; then
-    before_enabled=$(sed -n '1p' "$STATE_DIR/service-before")
-    before_active=$(sed -n '2p' "$STATE_DIR/service-before")
-fi
-if [[ $before_enabled == enabled ]]; then
-    systemctl --user enable waydroid-apple-mpris.service >/dev/null
-fi
-if [[ $before_active == active ]]; then
-    systemctl --user start waydroid-apple-mpris.service
+[[ $WAM_RESTORE_RESULT == skipped_* ]] && keep_state_dir=1
+if ! systemctl --user daemon-reload >/dev/null 2>&1; then
+    printf 'Warning: systemctl --user daemon-reload failed.\n' >&2
+    keep_state_dir=1
 fi
 
-case "$STATE_DIR" in
-    */waydroid-apple-music) rm -rf -- "$STATE_DIR" ;;
-    *) printf 'Refusing to remove unexpected state path: %s\n' "$STATE_DIR" >&2; exit 1 ;;
-esac
+wam_restore_service_state "$STATE_DIR"
+((WAM_SERVICE_RESTORE_PENDING)) && keep_state_dir=1
+
+wam_restore_resources "$PROJECT_DIR" "$STATE_DIR"
+((WAM_RESOURCES_PENDING)) && keep_state_dir=1
+
+if ((keep_state_dir)); then
+    printf 'Removed installed services/files where safe; kept %s for unresolved backups or pending Waydroid restoration.\n' "$STATE_DIR"
+else
+    # Remove only known Ubuntu state files and empty directories; never delete sibling Fedora state.
+    rm -f -- \
+        "$STATE_DIR/installer" \
+        "$STATE_DIR/service-before" \
+        "$STATE_DIR/service-owned" \
+        "$STATE_DIR/waydroid-config.json" \
+        "$STATE_DIR/wireplumber-settings.tsv" \
+        "$STATE_DIR/waydroid-fake-wifi.json" \
+        "$STATE_DIR/waydroid-resources.json" \
+        "$STATE_DIR/pending-fake-wifi" \
+        "$STATE_DIR/pending-waydroid-resources" \
+        "$FEATURE_DIR/bridge" \
+        "$FEATURE_DIR/root-workaround" \
+        "$FEATURE_DIR/hires-overlay" \
+        "$FEATURE_DIR/pipewire-hires" \
+        "$FEATURE_DIR/bluetooth-fix" \
+        "$FEATURE_DIR/follow-output" \
+        "$FEATURE_DIR/fake-wifi" \
+        "$FEATURE_DIR/waydroid-resources"
+    rmdir -- "$BACKUP_DIR" "$FEATURE_DIR" "$STATE_DIR" 2>/dev/null || true
+fi
 rm -rf -- "$CACHE_HOME/waydroid-apple-music"
 rmdir -- "$LIB_DIR" "$APP_CONFIG_DIR" 2>/dev/null || true
 
-printf 'Removed this project and restored the settings it replaced.\n'
+if ((keep_state_dir)); then
+    printf 'Removal incomplete. Re-run ./uninstall.sh after resolving pending items.\n'
+else
+    printf 'Removed this project and restored the settings it replaced.\n'
+fi

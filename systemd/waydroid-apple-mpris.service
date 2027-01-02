@@ -6,8 +6,9 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=-%E/waydroid-apple-music/bridge.env
-ExecStart=/usr/bin/python3 %h/.local/lib/waydroid-apple-music/waydroid_apple_mpris.py
+ExecStart=/usr/bin/python3 -B %h/.local/lib/waydroid-apple-music/waydroid_apple_mpris.py
 Restart=on-failure
 RestartSec=3
 
